@@ -375,6 +375,14 @@ zone, intervals.icu key, Google authorization) is not ready, without writing
 anything. Then check that the values are not hidden in intervals.icu (*Fields*
 in the wellness dialog).
 
+**Will intervals.icu add Google Health / Fitbit support itself?**
+Not for now. In the intervals.icu forum thread *Google Health (Fitbit air)*
+(<https://forum.intervals.icu/t/google-health-fitbit-air/130172>, post 17, 8 July 2026)
+the answer quoted was that the Google Health API requires a Google app verification
+and a yearly CASA security assessment once an integration passes 100 users, and that
+this is not planned at this point. On Android, Health Connect apps are the usual route.
+On an iPhone there is no native route, which is why this bridge exists.
+
 **Can I make my copy public?**
 Please don't. The token is encrypted, but a private repository is the safe choice.
 
