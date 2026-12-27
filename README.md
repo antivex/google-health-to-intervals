@@ -52,6 +52,29 @@ smart scale, an altimeter). The Google Health API does not provide the Fitbit
 *sleep score*, so `sleepScore` stays empty. Empty values are never sent, so they never erase what
 you already have in intervals.icu.
 
+### Activities (TCX with heart-rate stream)
+
+In addition to wellness metrics, this fork can upload selected **Google Health
+exercises** to intervals.icu as Garmin **TCX** files with the full per-second
+heart-rate track (`heart-rate` data type), deduplicated via `external_id`, and
+automatically tagged with the matching intervals.icu sport (for example
+`RockClimbing`, `Run`, `Ride`, `Hike`, `Walk`, `Swim`, `WeightTraining`, `Yoga`).
+
+Configure it without touching code using GitHub repository **Variables**
+(*Settings -> Secrets and variables -> Actions -> Variables*) or `config.env`:
+
+| Variable | Example | What it does |
+|---|---|---|
+| `GHTI_ACTIVITY_TYPES` | `climbing` (or `all`, or `INDOOR_CLIMBING,BOULDERING`) | Comma-separated shortcuts (`climbing`, `running`, `cycling`, `swimming`, `walking`, `hiking`, `strength`, `yoga`, `all`) or exact Google Health `exerciseType` names. Leave empty to sync wellness only. |
+| `GHTI_ACTIVITIES_LAG_DAYS` | `1` | Wait N days before uploading activities (`1` = upload up to yesterday only, so you have all day to delete or merge split workouts in Fitbit). Wellness still syncs through today. |
+| `GHTI_TIMEZONE` | `Europe/Prague` | Time zone used to cut days at local midnight. |
+
+CLI shortcuts:
+- `ghti activities --days 90` — list the exact Google Health `exerciseType` values recorded in your account (so you don't have to guess names).
+- `ghti auth` — one-click local OAuth login (opens the browser and captures the `127.0.0.1:8765` redirect automatically).
+- `ghti sync --days 7 --dry-run --activities-lag-days 0` — preview wellness + activities without uploading.
+- `ghti sync --activities-only` / `ghti sync --no-activities` — run only one side.
+
 A number that cannot be a measurement is left out too, and the command says which one: a weight of
 2,000 kg or an oxygen saturation of 150% is outside the range Google's own API documents, and on
 your intervals.icu chart it would flatten a year of real readings into a straight line. The other
@@ -404,12 +427,14 @@ everybody.
 |---|---|
 | `Missing setting(s): ...` | Add the four secrets on GitHub under *Settings > Secrets and variables > Actions*. The names are case sensitive: `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `INTERVALS_API_KEY`, `INTERVALS_ATHLETE_ID`. On a computer they go in environment variables or in `config.env`. |
 | `GHTI_TIMEZONE=... is not a valid time zone` | Use a time zone name, not an offset: `Europe/Rome`, `America/New_York`. |
+| `GHTI_ACTIVITIES_LAG_DAYS=... must be a non-negative integer` or `--activities-lag-days must be 0 or greater` | Use `0` to include today's activities, or `1` to wait until the next day before uploading them. |
 
 ### Authorization, the first time
 
 | Message | What to do |
 |---|---|
 | `Paste the address from the browser: ghti auth-finish "http://127.0.0.1:8765/?state=..."` | You ran `auth-finish` with no address. Put the address from the browser between quotes, right after the command. In the workflow it goes in the *Address from the browser* field. |
+| `Timed out waiting for the browser redirect. Run ghti auth again.` | `ghti auth` waited 5 minutes for the browser to finish Google sign-in. Run `ghti auth` again and complete the consent screen promptly. |
 | `That does not look like the address from the browser` | Copy the **whole** address bar after you click Allow, starting with `http://127.0.0.1:8765/?state=`, and keep it in quotes. The browser page showing an error is normal (see the FAQ above). |
 | `Unexpected address host '...': expected 127.0.0.1` | You pasted a different link (often the consent link instead of the one you were sent back to). Use the address you landed on after allowing. |
 | `The address has no 'code' or 'state'` | The address was cut. Copy it again from the address bar, not from the page text. |

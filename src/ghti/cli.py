@@ -16,11 +16,15 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+from collections import Counter
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
 import sys
+import webbrowser
 from datetime import date, timedelta
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -70,9 +74,10 @@ from ghti.schedule import DEFAULT_AT, DEFAULT_DAYS, PLATFORMS
 from ghti.schedule import build as build_schedule
 from ghti.schedule import other_platforms
 from ghti.schedule import text as schedule_text
+from ghti.activities import GOOGLE_TO_INTERVALS_TYPE, parse_activity_types, parse_exercise
 from ghti.mapping import merge, to_wellness_records
 from ghti import sync as sync_mod
-from ghti.sync import SyncReport, export_csv, run_sync
+from ghti.sync import SyncReport, export_csv, open_google, run_sync
 from ghti import gaps as gaps_mod
 from ghti.intervals import IntervalsClient
 
@@ -130,7 +135,16 @@ def _report(report: SyncReport, show_values: bool) -> int:
 
 
 def _run_and_record(
-    command: str, settings, start: date, end: date, dry_run: bool, confirm: bool = True
+    command: str,
+    settings,
+    start: date,
+    end: date,
+    dry_run: bool,
+    confirm: bool = True,
+    sync_wellness: bool = True,
+    sync_activities: bool = True,
+    activity_types: tuple[str, ...] | None = None,
+    activities_end: date | None = None,
 ) -> SyncReport:
     """Run a sync and write one diary line, so `ghti status` can report it later.
 
@@ -139,7 +153,18 @@ def _run_and_record(
     """
     try:
         with _http() as http:
-            report = run_sync(settings, start, end, http, dry_run=dry_run, confirm=confirm)
+            report = run_sync(
+                settings,
+                start,
+                end,
+                http,
+                dry_run=dry_run,
+                confirm=confirm,
+                sync_wellness=sync_wellness,
+                sync_activities=sync_activities,
+                activity_types=activity_types,
+                activities_end=activities_end,
+            )
     except GhtiError as error:
         if not dry_run:
             line = journal.failure(
@@ -200,7 +225,23 @@ def cmd_sync(args) -> int:
     settings = _settings_or_record("sync", args.dry_run)
     end = settings.today()
     start = end - timedelta(days=args.days - 1)
-    report = _run_and_record("sync", settings, start, end, args.dry_run, confirm=args.confirm)
+    lag_days = settings.activities_lag_days if args.activities_lag_days is None else args.activities_lag_days
+    if lag_days < 0:
+        raise ConfigError(f"--activities-lag-days must be 0 or greater, not {lag_days}.")
+    activities_end = end - timedelta(days=lag_days)
+    activity_types = parse_activity_types(args.activity_types) if args.activity_types is not None else None
+    report = _run_and_record(
+        "sync",
+        settings,
+        start,
+        end,
+        args.dry_run,
+        confirm=args.confirm,
+        sync_wellness=not args.activities_only,
+        sync_activities=not args.no_activities,
+        activity_types=activity_types,
+        activities_end=activities_end,
+    )
     return _report(report, args.show_values)
 
 
@@ -211,8 +252,96 @@ def cmd_backfill(args) -> int:
         raise ConfigError(f"--from ({args.start}) is after --to ({end}).")
     if (end - args.start).days >= MAX_DAYS:
         raise ConfigError(f"The range is longer than {MAX_DAYS} days.")
-    report = _run_and_record("backfill", settings, args.start, end, args.dry_run, confirm=args.confirm)
+    activity_types = parse_activity_types(args.activity_types) if args.activity_types is not None else None
+    report = _run_and_record(
+        "backfill",
+        settings,
+        args.start,
+        end,
+        args.dry_run,
+        confirm=args.confirm,
+        sync_wellness=not args.activities_only,
+        sync_activities=not args.no_activities,
+        activity_types=activity_types,
+        activities_end=end,
+    )
     return _report(report, args.show_values)
+
+
+def cmd_activities(args) -> int:
+    """List the Google Health exerciseType values recorded in your recent history."""
+    if not 1 <= args.days <= MAX_DAYS:
+        raise ConfigError(f"--days must be between 1 and {MAX_DAYS}.")
+    settings = load_settings()
+    end = settings.today()
+    start = end - timedelta(days=args.days - 1)
+    with _http() as http:
+        client, _token, _updated = open_google(settings, http)
+        raw = client.fetch_exercises(start, end)
+    counts: Counter[str] = Counter()
+    for point in raw:
+        ex = parse_exercise(point)
+        if ex is not None:
+            counts[ex.exercise_type] += 1
+    if not counts:
+        print(f"No exercises found in Google Health between {start} and {end}.")
+        return 0
+    print(f"Found {len(counts)} activity type(s) in Google Health ({start} to {end}):")
+    for ex_type, count in counts.most_common():
+        sport = GOOGLE_TO_INTERVALS_TYPE.get(ex_type, "Other")
+        print(f"  {ex_type:<24} {count:>4}x  -> intervals.icu: {sport}")
+    print("\nUse these names (or shortcuts like climbing, running, cycling, swimming, all) in GHTI_ACTIVITY_TYPES.")
+    return 0
+
+
+def cmd_auth(args) -> int:
+    """One-click local OAuth loopback flow: opens the browser and captures the redirect automatically."""
+    settings = load_settings()
+    keys = _keys(settings)
+    link = build_auth_url(settings, keys, encode_client_id=False)
+    parsed = urlsplit(REDIRECT_URI)
+    host = parsed.hostname or "127.0.0.1"
+    port = parsed.port or 8765
+    captured: dict[str, str] = {}
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            captured["url"] = f"http://{host}:{port}{self.path}"
+            body = (
+                b"<html><body style='font-family:sans-serif;padding:2rem'>"
+                b"<h2>Authorization received</h2>"
+                b"<p>You can close this tab and return to the terminal.</p>"
+                b"</body></html>"
+            )
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *log_args) -> None:  # noqa: A002
+            pass
+
+    with HTTPServer((host, port), _Handler) as server:
+        server.timeout = 300
+        print(f"Opening Google authorization in your browser (listening on {REDIRECT_URI})...")
+        if not args.no_browser:
+            webbrowser.open(link)
+        print(f"If the browser did not open, visit:\n\n{link}\n")
+        server.handle_request()
+
+    address = captured.get("url", "")
+    if not address:
+        raise ConfigError("Timed out waiting for the browser redirect. Run `ghti auth` again.")
+    with _http() as http:
+        token, missing = exchange_code(settings, keys, address, http)
+    TokenStore(settings.token_file, keys).save(token)
+    expires = token.expires_at.strftime("%Y-%m-%d %H:%M UTC")
+    print(f"Google authorization saved ({settings.token_file}). It expires on {expires}.")
+    if missing:
+        names = ", ".join(scope.rsplit(".", 2)[-2] for scope in missing)
+        warning(f"Some permissions were not granted ({names}): that data will not be copied.")
+    return 0
 
 
 def cmd_auth_url(args) -> int:
@@ -596,6 +725,19 @@ def build_parser() -> argparse.ArgumentParser:
         help="do not read the days back from intervals.icu to check they were saved",
     )
     p.add_argument("--show-values", action="store_true", help="print the values (avoid in public logs)")
+    p.add_argument(
+        "--activity-types",
+        default=None,
+        help="comma-separated Google Health exerciseType values to upload as TCX (overrides GHTI_ACTIVITY_TYPES)",
+    )
+    p.add_argument(
+        "--activities-lag-days",
+        type=int,
+        default=None,
+        help="only sync activities up to today minus N days (default: GHTI_ACTIVITIES_LAG_DAYS or 0)",
+    )
+    p.add_argument("--activities-only", action="store_true", help="skip wellness and sync only activities")
+    p.add_argument("--no-activities", action="store_true", help="skip activities and sync only wellness")
     p.add_argument("--skip-if-unconfigured", action="store_true", help=argparse.SUPPRESS)
     p.set_defaults(func=cmd_sync)
 
@@ -619,7 +761,22 @@ def build_parser() -> argparse.ArgumentParser:
         help="do not read the days back from intervals.icu to check they were saved",
     )
     p.add_argument("--show-values", action="store_true")
+    p.add_argument(
+        "--activity-types",
+        default=None,
+        help="comma-separated Google Health exerciseType values to upload as TCX (overrides GHTI_ACTIVITY_TYPES)",
+    )
+    p.add_argument("--activities-only", action="store_true", help="skip wellness and sync only activities")
+    p.add_argument("--no-activities", action="store_true", help="skip activities and sync only wellness")
     p.set_defaults(func=cmd_backfill)
+
+    p = sub.add_parser("auth", help="authorize Google in the browser with an automatic local callback")
+    p.add_argument("--no-browser", action="store_true", help="do not automatically open the browser")
+    p.set_defaults(func=cmd_auth)
+
+    p = sub.add_parser("activities", help="list the Google Health activity types present in your account")
+    p.add_argument("--days", type=int, default=90, help="how many recent days to scan (default 90)")
+    p.set_defaults(func=cmd_activities)
 
     p = sub.add_parser("auth-url", help="print the Google consent link")
     p.set_defaults(func=cmd_auth_url)
