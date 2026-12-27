@@ -36,6 +36,10 @@ jobs:
       INTERVALS_ATHLETE_ID: ${{ secrets.INTERVALS_ATHLETE_ID }}
       GHTI_TIMEZONE: ${{ vars.GHTI_TIMEZONE }}
       GHTI_TOKEN_FILE: state/token.enc
+      # Optional: set GHTI_ACTIVITY_TYPES in repository Variables (e.g. "climbing", "all")
+      # to also upload exercises as TCX with full heart-rate stream.
+      GHTI_ACTIVITY_TYPES: ${{ vars.GHTI_ACTIVITY_TYPES }}
+      GHTI_ACTIVITIES_LAG_DAYS: ${{ vars.GHTI_ACTIVITIES_LAG_DAYS || '0' }}
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6

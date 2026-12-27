@@ -94,7 +94,7 @@ class IntervalsClient:
         params = {
             "oldest": oldest.isoformat(),
             "newest": newest.isoformat(),
-            "fields": ",".join(sorted(fields)),
+            "fields": ",".join(sorted(fields | {"id"})),
         }
         self.requests += 1
         response = self.http.get(url, params=params, auth=self.auth)
@@ -116,16 +116,54 @@ class IntervalsClient:
         """Send records (each with "id" = ISO date), CHUNK_SIZE at a time."""
         url = f"{BASE_URL}/athlete/{self.athlete_id}/wellness-bulk"
         for i in range(0, len(records), CHUNK_SIZE):
-            self._put(url, records[i : i + CHUNK_SIZE])
+            self._request("PUT", url, json=records[i : i + CHUNK_SIZE])
 
-    def _put(self, url: str, chunk: list[dict]) -> None:
+    def upload_activity(
+        self,
+        filename: str,
+        content: bytes,
+        *,
+        name: str,
+        description: str = "",
+        external_id: str = "",
+    ) -> dict:
+        """Upload a TCX/FIT activity file to intervals.icu (idempotent via external_id)."""
+        url = f"{BASE_URL}/athlete/{self.athlete_id}/activities"
+        params: dict[str, str] = {"name": name}
+        if description:
+            params["description"] = description
+        if external_id:
+            params["external_id"] = external_id
+        files = {"file": (filename, content, "application/vnd.garmin.tcx+xml")}
+        response = self._request("POST", url, params=params, files=files)
+        if not response.content:
+            return {}
+        try:
+            data = response.json()
+        except ValueError:
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def update_activity(self, activity_id: str, payload: dict) -> dict:
+        """Update fields on an uploaded activity (e.g. set `type` to `RockClimbing`)."""
+        url = f"{BASE_URL}/activity/{activity_id}"
+        response = self._request("PUT", url, json=payload)
+        if not response.content:
+            return {}
+        try:
+            data = response.json()
+        except ValueError:
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def _request(self, method: str, url: str, **kwargs) -> httpx.Response:
         for attempt in range(self.max_retries + 1):
             if self.requests >= MAX_REQUESTS_PER_RUN:
                 raise IntervalsError("Too many intervals.icu requests in one run; stopping to respect the limits.")
             self.requests += 1
-            response = self.http.put(url, json=chunk, auth=self.auth)
+            response = self.http.request(method, url, auth=self.auth, **kwargs)
             if response.status_code < 400:
-                return
+                return response
             if response.status_code in (429, 502, 503, 504) and attempt < self.max_retries:
                 header = response.headers.get("Retry-After")
                 wait = retry_wait(header, 30 * (attempt + 1))
@@ -134,6 +172,7 @@ class IntervalsClient:
                 self.sleep(wait)
                 continue
             raise _error(response, self.athlete_id)
+        raise AssertionError("unreachable")
 
 
 def _error(response: httpx.Response, athlete_id: str, extra: str = "") -> IntervalsError:

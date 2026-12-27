@@ -50,13 +50,16 @@ DATA_TYPES: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
     ("floors", "floors", "Floors", ()),  # idem: an interval type, summed by the roll-up
     ("daily-vo2-max", "dailyVo2Max", "DailyVO2Max", ("vo2Max", "date")),
     ("daily-respiratory-rate", "dailyRespiratoryRate", "DailyRespiratoryRate", ("breathsPerMinute", "date")),
+    ("exercise", "exercise", "Exercise", ("exerciseType", "displayName", "interval", "metricsSummary", "activeDuration", "notes")),
+    ("heart-rate", "heartRate", "HeartRate", ("beatsPerMinute", "sampleTime")),
 )
 
 # Nested fields our extractors walk into, as "Schema.field[.field]".
 NESTED: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("SleepSummary", ("minutesAsleep",)),
     ("SleepMetadata", ("nap",)),
-    ("SessionTimeInterval", ("civilEndTime", "endTime", "endUtcOffset")),
+    ("SessionTimeInterval", ("civilStartTime", "civilEndTime", "startTime", "endTime", "endUtcOffset")),
+    ("MetricsSummary", ("caloriesKcal", "distanceMillimeters", "elevationGainMillimeters", "averageHeartRateBeatsPerMinute")),
     ("ObservationSampleTime", ("civilTime", "physicalTime", "utcOffset")),
     ("CivilDateTime", ("date",)),
     ("DailyRollupDataPoint", ("civilStartTime", "steps", "floors")),
@@ -77,8 +80,10 @@ FILTERS = (
     "weight.sample_time.civil_time",
     "body_fat.sample_time.civil_time",
     "daily_oxygen_saturation.date",
-    "daily_vo2_max.date",
-    "daily_respiratory_rate.date",
+    ("daily_vo2_max.date"),
+    ("daily_respiratory_rate.date"),
+    ("exercise.interval.civil_start_time"),
+    ("heart_rate.sample_time.physical_time"),
 )
 
 # Methods we call: resource path in the discovery document -> URL suffix we build.

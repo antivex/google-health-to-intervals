@@ -18,7 +18,14 @@ from ghti.errors import ConfigError
 
 APP_NAME = "ghti"
 REQUIRED = ("GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET", "INTERVALS_API_KEY")
-OPTIONAL = ("INTERVALS_ATHLETE_ID", "GHTI_TOKEN_FILE", "GHTI_TIMEZONE", "GHTI_JOURNAL_FILE")
+OPTIONAL = (
+    "INTERVALS_ATHLETE_ID",
+    "GHTI_TOKEN_FILE",
+    "GHTI_TIMEZONE",
+    "GHTI_JOURNAL_FILE",
+    "GHTI_ACTIVITY_TYPES",
+    "GHTI_ACTIVITIES_LAG_DAYS",
+)
 
 # What a command that never touches Google needs. `ghti gaps` only reads
 # intervals.icu: asking it for a Google authorization it will not use turns a
@@ -80,6 +87,8 @@ class Settings:
     intervals_athlete_id: str
     token_file: Path
     timezone: str | None
+    activity_types: tuple[str, ...] = ()
+    activities_lag_days: int = 0
 
     def secrets(self) -> tuple[str, ...]:
         """Values that must never appear in output."""
@@ -162,6 +171,21 @@ def load_settings(needs: tuple[str, ...] = REQUIRED) -> Settings:
             ) from None
     token_file = Path(values.get("GHTI_TOKEN_FILE") or config_dir() / "token.enc")
     athlete = values.get("INTERVALS_ATHLETE_ID") or "0"  # "0" means "the owner of the API key"
+    raw_types = values.get("GHTI_ACTIVITY_TYPES", "")
+    from ghti.activities import parse_activity_types
+
+    activity_types = parse_activity_types(raw_types)
+    raw_lag = values.get("GHTI_ACTIVITIES_LAG_DAYS", "").strip()
+    lag_days = 0
+    if raw_lag:
+        try:
+            lag_days = int(raw_lag)
+        except ValueError:
+            raise ConfigError(
+                f"GHTI_ACTIVITIES_LAG_DAYS={raw_lag!r} must be a non-negative integer (e.g. 1 for yesterday)."
+            ) from None
+        if lag_days < 0:
+            raise ConfigError(f"GHTI_ACTIVITIES_LAG_DAYS={lag_days} must be 0 or greater.")
     return Settings(
         google_client_id=values.get("GOOGLE_CLIENT_ID", ""),
         google_client_secret=values.get("GOOGLE_CLIENT_SECRET", ""),
@@ -169,6 +193,8 @@ def load_settings(needs: tuple[str, ...] = REQUIRED) -> Settings:
         intervals_athlete_id=athlete,
         token_file=token_file,
         timezone=tz,
+        activity_types=activity_types,
+        activities_lag_days=lag_days,
     )
 
 

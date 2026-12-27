@@ -15,6 +15,14 @@ from datetime import date, timedelta
 
 import httpx
 
+from ghti.activities import (
+    EXERCISE_SCOPE,
+    Exercise,
+    build_tcx,
+    matches_filter,
+    parse_exercise,
+    parse_heart_rate,
+)
 from ghti.config import Settings
 from ghti.crypto import Keys
 from ghti.errors import AuthRequired, GhtiError, GoogleHealthError, describe
@@ -53,6 +61,8 @@ class SyncReport:
     days: dict[date, dict] = field(default_factory=dict)
     records_sent: int = 0
     records_confirmed: int | None = None  # None: not read back (dry run, --no-confirm, or the check failed)
+    activities_sent: int = 0
+    activities: list[str] = field(default_factory=list)
     ok: set[str] = field(default_factory=set)
     failed: dict[str, str] = field(default_factory=dict)
     skipped: set[str] = field(default_factory=set)
@@ -69,6 +79,9 @@ class SyncReport:
             values = self.days[day]
             shown = ", ".join(f"{k}={values[k]}" if show_values else k for k in FIELDS if k in values)
             lines.append(f"  {day}: {shown or '(no data)'}")
+        if self.activities:
+            lines.append(f"{verb} {self.activities_sent} activity(ies) to intervals.icu:")
+            lines += [f"  {item}" for item in self.activities]
         lines += [f"  skipped {name}: permission not granted" for name in sorted(self.skipped)]
         lines += [f"  FAILED {name}: {error}" for name, error in sorted(self.failed.items())]
         lines += [f"  note: {note}" for note in self.notes]
@@ -92,6 +105,8 @@ class SyncReport:
             values = self.days[day]
             cells = [str(values[k]) if show_values and k in values else ("yes" if k in values else "") for k in FIELDS]
             out.append(f"| {day} | " + " | ".join(cells) + " |")
+        if self.activities:
+            out += ["", f"### Activities ({self.activities_sent} {verb})"] + [f"- {item}" for item in self.activities]
         if self.skipped:
             out += ["", "Not authorized (tick every box at the next authorization): " + ", ".join(sorted(self.skipped))]
         if self.failed:
@@ -229,6 +244,73 @@ def _history_note(report: SyncReport) -> None:
         )
 
 
+def _sync_activities(
+    client: GoogleHealthClient,
+    intervals: IntervalsClient,
+    token: StoredToken,
+    start: date,
+    end: date,
+    allowed_types: tuple[str, ...],
+    report: SyncReport,
+    dry_run: bool,
+) -> None:
+    """Fetch matching Google Health exercises, attach HR stream as TCX, upload to intervals.icu."""
+    if not allowed_types or start > end:
+        return
+    if token.scopes and EXERCISE_SCOPE not in token.scopes:
+        report.skipped.add("activities")
+        return
+    try:
+        raw_points = client.fetch_exercises(start, end)
+    except GoogleHealthError as exc:
+        report.failed["activities"] = str(exc)
+        return
+    report.ok.add("activities")
+
+    exercises: list[Exercise] = []
+    for point in raw_points:
+        ex = parse_exercise(point)
+        if ex is None:
+            continue
+        if not (start <= ex.civil_date <= end):
+            continue
+        if matches_filter(ex, allowed_types):
+            exercises.append(ex)
+
+    # Oldest first so logs read chronologically.
+    exercises.sort(key=lambda e: e.start_time)
+
+    for ex in exercises:
+        try:
+            hr_points = client.fetch_heart_rate(ex.start_time, ex.end_time)
+            hr_samples = [s for p in hr_points if (s := parse_heart_rate(p)) is not None]
+        except GoogleHealthError as exc:
+            report.notes.append(f"Heart rate stream for {ex.display_name} ({ex.civil_date}) could not be read: {exc}")
+            hr_samples = []
+
+        tcx_bytes = build_tcx(ex, hr_samples)
+        if not dry_run:
+            uploaded = intervals.upload_activity(
+                ex.filename,
+                tcx_bytes,
+                name=ex.display_name,
+                description=ex.notes,
+                external_id=ex.external_id,
+            )
+            activity_id = uploaded.get("id")
+            if activity_id is not None and ex.intervals_type != "Other":
+                try:
+                    intervals.update_activity(str(activity_id), {"type": ex.intervals_type})
+                except GhtiError as exc:
+                    report.notes.append(
+                        f"Uploaded {ex.display_name} ({ex.civil_date}) as id={activity_id}, "
+                        f"but setting type={ex.intervals_type} failed: {exc}"
+                    )
+        report.activities_sent += 1
+        report.activities.append(ex.summary_line(len(hr_samples)))
+    report.notes.extend(note for note in client.notes if note not in report.notes)
+
+
 def run_sync(
     settings: Settings,
     start: date,
@@ -236,6 +318,10 @@ def run_sync(
     http: httpx.Client,
     dry_run: bool = False,
     confirm: bool = True,
+    sync_wellness: bool = True,
+    sync_activities: bool = True,
+    activity_types: tuple[str, ...] | None = None,
+    activities_end: date | None = None,
 ) -> SyncReport:
     client, token, updated = open_google(settings, http)
     intervals = IntervalsClient(http, settings.intervals_api_key, settings.intervals_athlete_id)
@@ -243,34 +329,41 @@ def run_sync(
     done_through: date | None = None  # last day whose window went through in full
     confirmed = 0
     checking = confirm and not dry_run
-    for window_start, window_end in windows(start, end):
-        try:
-            days = collect(client, token, window_start, window_end, report)
-            records = to_wellness_records(days)
-            if records and not dry_run:
-                intervals.put_wellness(records)  # push each window, so progress is kept
-        except (GhtiError, httpx.HTTPError) as error:
-            if done_through is None or dry_run:
-                raise  # nothing is written: re-running the same command is the right move
-            raise _interrupted(error, done_through, end, report) from error
-        if records and checking:
-            kept = _confirm_window(intervals, records, window_start, window_end, report)
-            if kept is None:
-                checking = False  # the check itself failed: count nothing, promise nothing
-            else:
-                confirmed += kept
-        report.days.update(days)
-        report.records_sent += len(records)
-        done_through = window_end
-    if checking and report.records_sent:
-        report.records_confirmed = confirmed
-        if confirmed == 0:
-            report.notes.append(
-                f"intervals.icu answered 200 but kept none of the {report.records_sent} day(s) sent. "
-                "Check INTERVALS_ATHLETE_ID (it must be your own athlete, or '0' for the key's owner)."
-            )
+    if sync_wellness:
+        for window_start, window_end in windows(start, end):
+            try:
+                days = collect(client, token, window_start, window_end, report)
+                records = to_wellness_records(days)
+                if records and not dry_run:
+                    intervals.put_wellness(records)  # push each window, so progress is kept
+            except (GhtiError, httpx.HTTPError) as error:
+                if done_through is None or dry_run:
+                    raise  # nothing is written: re-running the same command is the right move
+                raise _interrupted(error, done_through, end, report) from error
+            if records and checking:
+                kept = _confirm_window(intervals, records, window_start, window_end, report)
+                if kept is None:
+                    checking = False  # the check itself failed: count nothing, promise nothing
+                else:
+                    confirmed += kept
+            report.days.update(days)
+            report.records_sent += len(records)
+            done_through = window_end
+        if checking and report.records_sent:
+            report.records_confirmed = confirmed
+            if confirmed == 0:
+                report.notes.append(
+                    f"intervals.icu answered 200 but kept none of the {report.records_sent} day(s) sent. "
+                    "Check INTERVALS_ATHLETE_ID (it must be your own athlete, or '0' for the key's owner)."
+                )
+    types = settings.activity_types if activity_types is None else activity_types
+    act_end = end if activities_end is None else min(end, activities_end)
+    if sync_activities and types and start <= act_end:
+        for window_start, window_end in windows(start, act_end):
+            _sync_activities(client, intervals, token, window_start, window_end, types, report, dry_run)
     _check(report)
-    _history_note(report)
+    if sync_wellness:
+        _history_note(report)
     return report
 
 

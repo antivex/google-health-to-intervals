@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta
 
 import httpx
 
@@ -83,13 +83,48 @@ class GoogleHealthClient:
         field = metric.filter_field or ""  # None only for dailyRollUp, which does not come here
         return (other_spelling(field) or field) if self.filter_respelled else field
 
-    def _list(self, metric: Metric, field: str, start: date, end: date) -> list[dict]:
-        suffix = ":reconcile" if metric.method == "reconcile" else ""
-        url = f"{BASE_URL}/{metric.data_type}/dataPoints{suffix}"
-        params = {
-            "filter": build_filter(field, start, end + timedelta(days=1)),
-            "pageSize": metric.page_size,
-        }
+    def fetch_exercises(self, start: date, end: date) -> list[dict]:
+        """All `exercise` session data points whose civil start date is in start..end (inclusive)."""
+        field = "exercise.interval.civil_start_time"
+        if self.filter_respelled:
+            field = other_spelling(field) or field
+        try:
+            return self._list_raw("exercise", build_filter(field, start, end + timedelta(days=1)), page_size=25)
+        except GoogleHealthError as error:
+            other = other_spelling(field)
+            if other is None or self.filter_respelled or not _looks_like_filter_error(error):
+                raise
+            points = self._list_raw("exercise", build_filter(other, start, end + timedelta(days=1)), page_size=25)
+            self.filter_respelled = True
+            self.notes.append(
+                f'Google wanted the day filter written "{other}", not "{field}": '
+                "used for the rest of this run, one extra request. Nothing for you to do."
+            )
+            return points
+
+    def fetch_heart_rate(self, start_time: datetime, end_time: datetime) -> list[dict]:
+        """All `heart-rate` sample data points in [start_time, end_time] (UTC)."""
+        start_iso = start_time.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        # Exclusive upper bound in AIP-160; add 1s so a sample at exact end_time is included.
+        end_iso = (end_time.astimezone(UTC) + timedelta(seconds=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        field = "heart_rate.sample_time.physical_time"
+        if self.filter_respelled:
+            field = other_spelling(field) or field
+        expr = f'{field} >= "{start_iso}" AND {field} < "{end_iso}"'
+        try:
+            return self._list_raw("heart-rate", expr, page_size=1000)
+        except GoogleHealthError as error:
+            other = other_spelling(field)
+            if other is None or self.filter_respelled or not _looks_like_filter_error(error):
+                raise
+            other_expr = f'{other} >= "{start_iso}" AND {other} < "{end_iso}"'
+            points = self._list_raw("heart-rate", other_expr, page_size=1000)
+            self.filter_respelled = True
+            return points
+
+    def _list_raw(self, data_type: str, filter_expr: str, page_size: int, suffix: str = "") -> list[dict]:
+        url = f"{BASE_URL}/{data_type}/dataPoints{suffix}"
+        params: dict[str, str | int] = {"filter": filter_expr, "pageSize": page_size}
         points: list[dict] = []
         for _ in range(MAX_PAGES):
             data = self._call("GET", url, params=params)
@@ -99,6 +134,15 @@ class GoogleHealthClient:
                 break
             params["pageToken"] = token
         return points
+
+    def _list(self, metric: Metric, field: str, start: date, end: date) -> list[dict]:
+        suffix = ":reconcile" if metric.method == "reconcile" else ""
+        return self._list_raw(
+            metric.data_type,
+            build_filter(field, start, end + timedelta(days=1)),
+            page_size=metric.page_size,
+            suffix=suffix,
+        )
 
     def _daily_rollup(self, metric: Metric, start: date, end: date) -> list[dict]:
         url = f"{BASE_URL}/{metric.data_type}/dataPoints:dailyRollUp"
